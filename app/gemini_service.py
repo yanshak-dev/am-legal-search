@@ -86,7 +86,7 @@ async def analyze_query(
     api_key: str | None,
     model: str = DEFAULT_MODEL,
 ) -> dict:
-    """Detect query language and produce optimal Armenian legal search keywords."""
+    """Detect query language, identify primary Armenian governing laws/codes, and extract precise search terms."""
     local_lang = detect_language_local(query)
     year_m = re.search(r"\b(199\d|20[0-2]\d)\b", query)
     case_m = re.search(r"[\u0530-\u058FA-Za-z]{2,5}\d?/\d{2,6}/\d{2}/\d{2}", query)
@@ -95,7 +95,9 @@ async def analyze_query(
     fallback = {
         "detected_language": local_lang,
         "armenian_query": query,
+        "primary_laws": [],
         "alt_queries": [],
+        "topic_keywords": [w for w in re.split(r"[\s,.;:()«»\"']+", query) if len(w) >= 3],
         "act_number": act_m.group(0) if act_m else "",
         "case_number": case_m.group(0) if case_m else "",
         "year": year_m.group(1) if year_m else "",
@@ -103,21 +105,23 @@ async def analyze_query(
     if not api_key:
         return fallback
 
-    prompt = f"""You are an Armenian legal search query planner.
-Analyze the user's legal search query and return ONLY a JSON object with these fields:
+    prompt = f"""You are an expert Armenian legal research planner.
+Analyze the user's legal query and return ONLY a JSON object with these exact fields:
 - "detected_language": ISO 639-1 code of the user's query ("ru", "hy", or "en").
-- "armenian_query": concise 1-4 word Armenian legal search phrase (exact Armenian statutory/judicial terminology, e.g. "աշխատանքային պայմանագրի լուծում" or "Հարկային օրենսգիրք ԱԱՀ") optimized for searching arlis.am and datalex.am.
-- "alt_queries": array of 2 shorter/broader Armenian legal search phrases or synonyms (1-3 words each).
-- "act_number": law/decree number if mentioned in the query, else "".
+- "armenian_query": concise 2-5 word Armenian legal phrase capturing the exact topic (e.g. "աշխատանքային պայմանագրի լուծում", "հայցային վաղեմություն", "վարձակալության տույժ").
+- "primary_laws": array of 1-2 exact official Armenian titles of the main Republic of Armenia Codes or Laws governing this topic on arlis.am (e.g. ["ՀՀ աշխատանքային օրենսգիրք"], ["ՀՀ քաղաքացիական օրենսգիրք"], ["ՀՀ հարկային օրենսգիրք"], ["ՀՀ վարչական դատավարության օրենսգիրք"]). Empty array [] if no specific code applies.
+- "alt_queries": array of 2 precise Armenian legal search phrases (2-4 words each) useful for searching court decisions and government decrees on this topic.
+- "topic_keywords": array of 3-6 specific Armenian topic words (excluding generic words like "օրենք", "որոշում", "մասին", "հայաստանի").
+- "act_number": law/decree number if mentioned, else "".
 - "case_number": Armenian court case number if mentioned, else "".
 - "year": 4-digit year if mentioned, else "".
 
 User query: {query}"""
 
-    def _call() -> dict:
+    def _call(use_model: str) -> dict:
         client = genai.Client(api_key=api_key)
         resp = client.models.generate_content(
-            model=model,
+            model=use_model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 temperature=0.1,
@@ -127,17 +131,30 @@ User query: {query}"""
         return _parse_json_loose(resp.text or "")
 
     try:
-        data = await asyncio.to_thread(_call)
+        try:
+            data = await asyncio.to_thread(_call, model)
+        except Exception:
+            data = await asyncio.to_thread(_call, DEFAULT_MODEL) if model != DEFAULT_MODEL else {}
         if not data:
             return fallback
         return {
             "detected_language": data.get("detected_language") or local_lang,
             "armenian_query": clean_whitespace(str(data.get("armenian_query") or query)),
+            "primary_laws": [
+                clean_whitespace(str(x))
+                for x in (data.get("primary_laws") or [])
+                if clean_whitespace(str(x))
+            ][:2],
             "alt_queries": [
                 clean_whitespace(str(q))
                 for q in (data.get("alt_queries") or [])
                 if clean_whitespace(str(q))
-            ][:3],
+            ][:2],
+            "topic_keywords": [
+                clean_whitespace(str(w))
+                for w in (data.get("topic_keywords") or [])
+                if len(clean_whitespace(str(w))) >= 3
+            ][:6] or fallback["topic_keywords"],
             "act_number": clean_whitespace(str(data.get("act_number") or fallback["act_number"])),
             "case_number": clean_whitespace(str(data.get("case_number") or fallback["case_number"])),
             "year": clean_whitespace(str(data.get("year") or fallback["year"])),
@@ -155,37 +172,42 @@ async def _fetch_generic_page(client, url: str, keywords: list[str]) -> str:
         if "pdf" in ct or "octet-stream" in ct:
             return ""
         text = html_to_clean_text(r.text)
-        return extract_relevant_excerpt(text, keywords, max_chars=3200)
+        return extract_relevant_excerpt(text, keywords, max_chars=3400)
     except Exception:
         return ""
 
 
-async def grounding_search_sites(
+async def _grounding_single_site(
+    site: SourceId,
     query: str,
     armenian_query: str,
-    target_sources: list[SourceId],
+    primary_laws: list[str],
     api_key: str,
-    model: str = DEFAULT_MODEL,
-    max_per_source: int = 4,
+    model: str,
+    max_results: int,
+    keywords: list[str],
 ) -> tuple[list[RawDocument], str]:
-    """Use Gemini Google Search Grounding scoped to the selected Armenian legal portals."""
-    if not api_key or not target_sources:
-        return [], ""
+    """Run a dedicated Gemini Google Search Grounding query for ONE specific Armenian portal."""
+    hints = {
+        "arlis.am": "official Armenian codes, laws, or normative legal acts (/hy/acts/ or DocumentView)",
+        "datalex.am": "Armenian court cases or judicial decisions matching this exact legal issue",
+        "e-gov.am": "Armenian Government or Prime Minister decrees (/gov-decrees/item/ or /decrees/item/) specifically regulating this topic",
+        "cassationcourt.am": "Armenian Court of Cassation precedent decisions (/precedent/precedent-single-decision/ or /decisions/) specifically addressing this legal issue",
+    }[site]
 
-    site_expr = " OR ".join(f"site:{s}" for s in target_sources)
-    prompt = f"""Find official Armenian legal documents, laws, government decrees, or court decisions relevant to the topic below.
-Search ONLY within these official websites: {site_expr}
+    laws_hint = f"\nLikely governing law(s): {', '.join(primary_laws)}" if primary_laws and site == "arlis.am" else ""
+    prompt = f"""Search ONLY within site:{site} for {hints} that DIRECTLY address this exact topic:
+Topic: {query}
+Armenian search terms: {armenian_query}{laws_hint}
 
-User topic: {query}
-Armenian legal keywords: {armenian_query}
+Run targeted Google searches using `site:{site}` with the Armenian legal terms.
+Only cite specific document pages from {site} that are genuinely about this exact topic — skip homepages, generic category pages, and unrelated documents.
+Briefly list the exact relevant documents found on {site} with their titles, numbers, dates, and key legal rules."""
 
-Search across ALL requested websites ({', '.join(target_sources)}) using targeted site: queries in Armenian.
-Return a brief structured factual summary of the specific official laws, decrees, and court decisions found on these sites, citing exact titles, document/case numbers, dates, and key legal provisions."""
-
-    def _call():
+    def _call(use_model: str):
         client = genai.Client(api_key=api_key)
         return client.models.generate_content(
-            model=model,
+            model=use_model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 temperature=0.1,
@@ -194,11 +216,17 @@ Return a brief structured factual summary of the specific official laws, decrees
         )
 
     try:
-        resp = await asyncio.to_thread(_call)
+        try:
+            resp = await asyncio.to_thread(_call, model)
+        except Exception:
+            if model != DEFAULT_MODEL:
+                resp = await asyncio.to_thread(_call, DEFAULT_MODEL)
+            else:
+                return [], ""
     except Exception:
         return [], ""
 
-    grounding_notes = clean_whitespace(resp.text or "")[:3000]
+    note_text = clean_whitespace(resp.text or "")[:1200]
     raw_chunks: list[tuple[str, str]] = []
 
     try:
@@ -217,66 +245,60 @@ Return a brief structured factual summary of the specific official laws, decrees
         pass
 
     if not raw_chunks:
-        return [], grounding_notes
-
-    keywords = [w for w in re.split(r"[\s,.;:()«»\"']+", armenian_query) if len(w) >= 3]
-    allowed = set(target_sources)
+        return [], note_text
 
     async with make_client(verify=False, timeout=14.0) as client:
         resolved_urls = await asyncio.gather(
-            *[resolve_redirect_url(client, uri) for uri, _ in raw_chunks[:18]],
+            *[resolve_redirect_url(client, uri) for uri, _ in raw_chunks[:10]],
             return_exceptions=True,
         )
 
-        # Keep only resolved URLs belonging to requested target portals
-        valid_items: list[tuple[SourceId, str, str]] = []
+        valid_items: list[tuple[str, str]] = []
         seen_urls: set[str] = set()
-        per_source_count: dict[SourceId, int] = {s: 0 for s in target_sources}
 
-        for (orig_uri, chunk_title), resolved in zip(raw_chunks[:18], resolved_urls):
+        for (orig_uri, chunk_title), resolved in zip(raw_chunks[:10], resolved_urls):
             final_url = resolved if isinstance(resolved, str) else orig_uri
-            src = _domain_to_source(final_url)
-            if not src or src not in allowed:
+            if _domain_to_source(final_url) != site:
                 continue
-            # Normalize trailing fragments
             clean_url = final_url.split("#")[0]
-            # Skip generic homepages without document paths
             parsed = urlparse(clean_url)
-            if parsed.path in ("", "/", "/hy", "/hy/", "/ru", "/ru/", "/en", "/en/") and not parsed.query:
+            # Reject generic homepages or bare listing pages
+            if parsed.path in (
+                "", "/", "/hy", "/hy/", "/ru", "/ru/", "/en", "/en/",
+                "/gov-decrees/", "/decrees/", "/decisions/",
+            ) and not parsed.query:
                 continue
-            if clean_url in seen_urls:
+            if clean_url.lower() in seen_urls:
                 continue
-            if per_source_count[src] >= max_per_source:
-                continue
-            seen_urls.add(clean_url)
-            per_source_count[src] += 1
-            valid_items.append((src, clean_url, clean_whitespace(chunk_title)))
+            seen_urls.add(clean_url.lower())
+            valid_items.append((clean_url, clean_whitespace(chunk_title)))
+            if len(valid_items) >= max_results:
+                break
 
         if not valid_items:
-            return [], grounding_notes
+            return [], note_text
 
-        async def _hydrate(src: SourceId, url: str, fallback_title: str) -> RawDocument:
+        async def _hydrate(url: str, fallback_title: str) -> RawDocument:
             title = fallback_title
             date = ""
             content = ""
-            if src == "e-gov.am":
+            if site == "e-gov.am":
                 ft, fd, fc = await fetch_egov_document(client, url, keywords)
                 title = ft or title
                 date = fd
                 content = fc
-            elif src == "cassationcourt.am":
+            elif site == "cassationcourt.am":
                 ft, fd, fc = await fetch_cassation_document(client, url, keywords)
                 title = ft or title
                 date = fd
                 content = fc
             else:
                 content = await _fetch_generic_page(client, url, keywords)
-                if not title or title.lower() in ("arlis.am", "datalex.am", "www.arlis.am"):
-                    # Try grabbing first sentence as title hint
+                if not title or title.lower() in (site, f"www.{site}"):
                     title = content[:110] if content else url
 
             return RawDocument(
-                source=src,
+                source=site,
                 title=title or url,
                 url=url,
                 date=date,
@@ -286,10 +308,53 @@ Return a brief structured factual summary of the specific official laws, decrees
             )
 
         docs = await asyncio.gather(
-            *[_hydrate(src, url, title) for src, url, title in valid_items],
+            *[_hydrate(url, title) for url, title in valid_items],
             return_exceptions=True,
         )
-        return [d for d in docs if isinstance(d, RawDocument)], grounding_notes
+        return [d for d in docs if isinstance(d, RawDocument)], note_text
+
+
+async def grounding_search_sites(
+    query: str,
+    armenian_query: str,
+    primary_laws: list[str],
+    topic_keywords: list[str],
+    target_sources: list[SourceId],
+    api_key: str,
+    model: str = DEFAULT_MODEL,
+    max_per_source: int = 4,
+) -> tuple[list[RawDocument], str]:
+    """Run dedicated per-site Google Search Grounding in parallel across all selected portals."""
+    if not api_key or not target_sources:
+        return [], ""
+
+    results = await asyncio.gather(
+        *[
+            _grounding_single_site(
+                site=src,
+                query=query,
+                armenian_query=armenian_query,
+                primary_laws=primary_laws,
+                api_key=api_key,
+                model=model,
+                max_results=max_per_source,
+                keywords=topic_keywords,
+            )
+            for src in target_sources
+        ],
+        return_exceptions=True,
+    )
+
+    all_docs: list[RawDocument] = []
+    notes: list[str] = []
+    for src, res in zip(target_sources, results):
+        if isinstance(res, tuple):
+            docs, note = res
+            all_docs.extend(docs)
+            if note:
+                notes.append(f"[{src}] {note}")
+
+    return all_docs, "\n".join(notes)[:3500]
 
 
 async def summarize_documents(
@@ -300,7 +365,7 @@ async def summarize_documents(
     api_key: str | None,
     model: str = DEFAULT_MODEL,
 ) -> tuple[str, list[SummarizedDocument]]:
-    """Use Gemini to rank, translate, and summarize found official documents in the user's language."""
+    """Strictly filter off-topic links and summarize only genuinely relevant official documents."""
     lang_names = {
         "ru": "Russian (русский язык)",
         "hy": "Armenian (հայերեն)",
@@ -308,17 +373,16 @@ async def summarize_documents(
     }
     target_lang_label = lang_names.get(detected_language, "Russian (русский язык)")
 
-    # Fallback when no API key is configured
     if not api_key:
         if detected_language == "hy":
             overview = (
-                f"Գտնվել է {len(raw_docs)} փաստաթուղթ։ Ամփոփագիր և թարգմանություն ստանալու համար "
+                f"Գտնվել է {len(raw_docs)} փաստաթուղթ։ Ամփոփագիր, թարգմանություն և ճշգրիտ ֆիլտրում ստանալու համար "
                 "կարգավորումներում ավելացրեք Gemini API բանալին։"
             )
         else:
             overview = (
-                f"Найдено документов: {len(raw_docs)}. Чтобы получать умное ИИ-резюме "
-                "и перевод с армянского, укажите ваш Gemini API ключ в настройках (значок шестерёнки)."
+                f"Найдено документов: {len(raw_docs)}. Чтобы получать умное ИИ-резюме, перевод с армянского "
+                "и точную фильтрацию по теме, укажите ваш Gemini API ключ в настройках."
             )
         fallback_docs = [
             SummarizedDocument(
@@ -341,15 +405,14 @@ async def summarize_documents(
     if not raw_docs:
         if detected_language == "hy":
             return (
-                "Նշված հարցմամբ պաշտոնական կայքերում փաստաթղթեր չեն գտնվել։ Փորձեք ավելի կարճ կամ ընդհանուր բանալի բառեր։",
+                "Նշված թեմայով ընտրված պաշտոնական կայքերում համապատասխան փաստաթղթեր չեն գտնվել։ Փորձեք վերաձևակերպել հարցումը։",
                 [],
             )
         return (
-            "По этому запросу документы на выбранных порталах не найдены. Попробуйте сократить запрос или использовать более общие юридические термины.",
+            "По этой теме релевантные документы на выбранных порталах не найдены. Попробуйте уточнить или переформулировать запрос.",
             [],
         )
 
-    # Prepare compact, indexed payload so Gemini can only reference real documents
     doc_payload = []
     for idx, d in enumerate(raw_docs):
         doc_payload.append(
@@ -365,42 +428,46 @@ async def summarize_documents(
             }
         )
 
-    prompt = f"""You are an expert Armenian legal research assistant.
-The user asked a question and we retrieved real documents from official Armenian portals (arlis.am, datalex.am, e-gov.am, cassationcourt.am).
+    prompt = f"""You are a strict, high-precision Armenian legal research assistant.
+The user asked a legal question, and we retrieved candidate documents from official Armenian portals (arlis.am, datalex.am, e-gov.am, cassationcourt.am).
 
 USER QUERY: {query}
 REQUIRED OUTPUT LANGUAGE: {target_lang_label}
 
-ADDITIONAL WEB GROUNDING CONTEXT (for background accuracy only):
-{grounding_notes[:2000] if grounding_notes else "None"}
+ADDITIONAL WEB GROUNDING CONTEXT:
+{grounding_notes[:2500] if grounding_notes else "None"}
 
-RETRIEVED OFFICIAL DOCUMENTS (JSON):
+CANDIDATE OFFICIAL DOCUMENTS (JSON):
 {json.dumps(doc_payload, ensure_ascii=False)}
 
 TASK:
-Return ONLY valid JSON with this exact schema:
+Evaluate EVERY candidate document for strict topical relevance to the USER QUERY and return ONLY valid JSON:
 {{
-  "overview": "A concise 2-4 sentence executive answer to the user's question in {target_lang_label}, synthesizing the most relevant retrieved documents.",
+  "overview": "A clear 2-4 sentence executive answer to the user's question in {target_lang_label}, based strictly on the RELEVANT retrieved documents.",
   "documents": [
     {{
       "id": 0,
+      "relevance": "high" | "medium" | "low" | "irrelevant",
       "title": "Clear, readable document title in {target_lang_label}",
       "doc_number": "Document/act/case number if identifiable, else ''",
       "date": "Date if identifiable, else ''",
-      "meta": "Short tag like 'Закон РА', 'Постановление Правительства', 'Гражданское дело', 'Прецедент Кассационного суда' in {target_lang_label}",
-      "summary": "2-4 crisp, informative sentences in {target_lang_label} explaining what this specific document contains regarding the user's topic.",
-      "key_points": ["Up to 3 concise bullet points (articles, deadlines, rules, court holding) in {target_lang_label}"],
-      "relevance": "high" | "medium" | "low"
+      "meta": "Short tag like 'Кодекс РА', 'Закон РА', 'Постановление Правительства', 'Судебное дело', 'Прецедент Кассационного суда' in {target_lang_label}",
+      "summary": "2-4 crisp, factual sentences in {target_lang_label} explaining specifically what this document says about the user's topic.",
+      "key_points": ["Up to 3 concise bullet points (articles, deadlines, rules, court holding) in {target_lang_label}"]
     }}
   ]
 }}
 
-STRICT RULES:
-1. Write ALL output fields ("overview", "title", "meta", "summary", "key_points") strictly in {target_lang_label}.
-2. ONLY use "id" values that exist in the RETRIEVED OFFICIAL DOCUMENTS list above. NEVER invent documents or URLs.
-3. INCLUDE EVERY SINGLE document from RETRIEVED OFFICIAL DOCUMENTS in the "documents" array (all portals: arlis.am, datalex.am, e-gov.am, cassationcourt.am must be preserved — do NOT drop documents just because another portal already has matches). Instead, mark less directly relevant ones with "relevance": "low" and highly relevant ones with "high" or "medium".
-4. Rank documents from most relevant to least relevant.
-5. Be honest and accurate: if a document's text excerpt is brief, summarize only what is confirmed in the excerpt and grounding context without inventing article numbers."""
+STRICT RELEVANCE RULES (VERY IMPORTANT):
+1. Write ALL output fields strictly in {target_lang_label}.
+2. ONLY use "id" values from CANDIDATE OFFICIAL DOCUMENTS above. NEVER invent documents or URLs.
+3. Mark a document as "irrelevant" if it is NOT actually about the user's topic! Examples of "irrelevant":
+   - An unrelated law (e.g. Preschool Education, Libraries, Space Treaty, Extradition Treaty) that merely contains one generic word in passing.
+   - An individual PM personnel appointment/dismissal/business-trip order for a random person when the user asks a general legal question.
+   - A court case or criminal verdict about a completely different dispute/crime.
+   - A generic homepage or news announcement without substantive legal rules on the topic.
+4. KEEP every genuinely relevant ("high" or "medium") document across ALL portals (arlis.am, datalex.am, e-gov.am, cassationcourt.am) — do NOT drop a relevant datalex.am, e-gov.am, or cassationcourt.am document just because arlis.am already has matches!
+5. Be honest: if only 2 or 3 documents are truly on topic, return only those as high/medium and mark the rest as "irrelevant". Quality and accuracy matter far more than quantity."""
 
     def _call(use_model: str) -> dict:
         client = genai.Client(api_key=api_key)
@@ -408,7 +475,7 @@ STRICT RULES:
             model=use_model,
             contents=prompt,
             config=types.GenerateContentConfig(
-                temperature=0.2,
+                temperature=0.15,
                 response_mime_type="application/json",
             ),
         )
@@ -452,7 +519,8 @@ STRICT RULES:
         return overview, fallback_docs
 
     overview = clean_whitespace(str(parsed.get("overview") or ""))
-    summarized: list[SummarizedDocument] = []
+    high_med: list[SummarizedDocument] = []
+    low_docs: list[SummarizedDocument] = []
     used_ids: set[int] = set()
 
     for item in parsed.get("documents") or []:
@@ -463,59 +531,56 @@ STRICT RULES:
         if idx < 0 or idx >= len(raw_docs) or idx in used_ids:
             continue
         used_ids.add(idx)
-        orig = raw_docs[idx]
-        rel = item.get("relevance")
+
+        rel = str(item.get("relevance") or "irrelevant").lower().strip()
+        if rel == "irrelevant":
+            continue
         if rel not in ("high", "medium", "low"):
             rel = "medium"
-        summarized.append(
-            SummarizedDocument(
-                source=orig.source,
-                title=clean_whitespace(str(item.get("title") or orig.title)),
-                original_title=orig.title,
-                url=orig.url,
-                date=clean_whitespace(str(item.get("date") or orig.date)),
-                doc_number=clean_whitespace(str(item.get("doc_number") or orig.doc_number)),
-                meta=clean_whitespace(str(item.get("meta") or orig.meta)),
-                summary=clean_whitespace(str(item.get("summary") or orig.snippet or orig.title)),
-                key_points=[
-                    clean_whitespace(str(kp))
-                    for kp in (item.get("key_points") or [])
-                    if clean_whitespace(str(kp))
-                ][:4],
-                relevance=rel,
-                via=orig.via,
-            )
-        )
 
-    # Ensure no retrieved document is silently dropped if Gemini omitted its id
-    for idx, orig in enumerate(raw_docs):
-        if idx in used_ids:
-            continue
-        summarized.append(
-            SummarizedDocument(
-                source=orig.source,
-                title=orig.title,
-                original_title=orig.title,
-                url=orig.url,
-                date=orig.date,
-                doc_number=orig.doc_number,
-                meta=orig.meta,
-                summary=orig.snippet or (orig.content[:280] if orig.content else orig.title),
-                key_points=[],
-                relevance="low",
-                via=orig.via,
-            )
+        orig = raw_docs[idx]
+        doc = SummarizedDocument(
+            source=orig.source,
+            title=clean_whitespace(str(item.get("title") or orig.title)),
+            original_title=orig.title,
+            url=orig.url,
+            date=clean_whitespace(str(item.get("date") or orig.date)),
+            doc_number=clean_whitespace(str(item.get("doc_number") or orig.doc_number)),
+            meta=clean_whitespace(str(item.get("meta") or orig.meta)),
+            summary=clean_whitespace(str(item.get("summary") or orig.snippet or orig.title)),
+            key_points=[
+                clean_whitespace(str(kp))
+                for kp in (item.get("key_points") or [])
+                if clean_whitespace(str(kp))
+            ][:4],
+            relevance=rel,
+            via=orig.via,
         )
+        if rel in ("high", "medium"):
+            high_med.append(doc)
+        else:
+            low_docs.append(doc)
 
-    # Sort strictly high -> medium -> low while preserving relative order
+    # Keep all high & medium docs; only include low-relevance docs if very few strong hits exist
+    summarized = list(high_med)
+    if len(summarized) < 3 and low_docs:
+        summarized.extend(low_docs[: max(0, 3 - len(summarized))])
+
     order_map = {"high": 0, "medium": 1, "low": 2}
     summarized.sort(key=lambda d: order_map.get(d.relevance, 1))
 
     if not overview:
-        overview = (
-            f"Найдено и обработано документов: {len(summarized)}."
-            if detected_language != "hy"
-            else f"Գտնվել և ամփոփվել է {len(summarized)} փաստաթուղթ։"
-        )
+        if summarized:
+            overview = (
+                f"Найдено релевантных документов по теме: {len(summarized)}."
+                if detected_language != "hy"
+                else f"Թեմային համապատասխան գտնվել է {len(summarized)} փաստաթուղթ։"
+            )
+        else:
+            overview = (
+                "Точных совпадений по вашему запросу на выбранных порталах не найдено. Попробуйте уточнить формулировку или ключевые юридические термины."
+                if detected_language != "hy"
+                else "Ձեր հարցմանը համապատասխան փաստաթղթեր չեն գտնվել։ Փորձեք վերաձևակերպել հարցումը։"
+            )
 
     return overview, summarized

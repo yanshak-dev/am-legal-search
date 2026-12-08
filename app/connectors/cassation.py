@@ -21,7 +21,6 @@ async def fetch_cassation_document(
 ) -> tuple[str, str, str]:
     """Fetch a cassationcourt.am decision page (or API JSON) and return (title, date, excerpt)."""
     try:
-        # Check if URL matches /precedent/precedent-single-decision/{chamber}/{id}
         m = re.search(r"/precedent/precedent-single-decision/([^/]+)/(\d+)", url)
         if m:
             chamber, doc_id = m.group(1), m.group(2)
@@ -73,26 +72,20 @@ async def fetch_cassation_document(
 async def search_cassation_direct(
     armenian_query: str,
     alt_queries: list[str] | None = None,
+    topic_keywords: list[str] | None = None,
     max_results: int = 4,
 ) -> list[RawDocument]:
-    """Search cassationcourt.am site search & recent precedent decisions directly.
-    (Deep precedent full-text search across all chambers is also enhanced by Google Search Grounding.)
+    """Search cassationcourt.am site search directly (no noisy random homepage fallback).
+    Deep precedent search across all chambers is handled by dedicated site:cassationcourt.am Google Grounding.
     """
-    terms_raw = [armenian_query] + (alt_queries or [])
-    keywords = list(
-        dict.fromkeys(
-            w.lower()
-            for q in terms_raw
-            for w in re.split(r"[\s,.;:()«»\"']+", q)
-            if len(w) >= 3
-        )
-    )
+    keywords = topic_keywords or [
+        w for w in re.split(r"[\s,.;:()«»\"']+", armenian_query) if len(w) >= 3
+    ]
 
     async with make_client(verify=True, timeout=18.0) as client:
         docs: list[RawDocument] = []
         seen_urls: set[str] = set()
 
-        # 1. Try cassationcourt.am site-wide search with CSRF token
         try:
             r0 = await client.get(f"{BASE_URL}/", timeout=14.0)
             if r0.status_code == 200:
@@ -100,10 +93,7 @@ async def search_cassation_direct(
                 tok_el = soup0.find("input", {"name": "search[_token]"})
                 token = tok_el["value"] if tok_el else ""
 
-                # Try query and shortest key phrase
-                try_terms = [armenian_query]
-                if keywords:
-                    try_terms.append(max(keywords, key=len))
+                try_terms = [armenian_query] + (alt_queries or [])[:1]
                 for q_term in dict.fromkeys(t for t in try_terms if len(t) >= 3):
                     r1 = await client.get(
                         f"{BASE_URL}/search-result",
@@ -122,7 +112,6 @@ async def search_cassation_direct(
                             for k in [
                                 "precedent-single-decision",
                                 "/decisions/",
-                                "/news/",
                                 ".pdf",
                             ]
                         ):
@@ -148,48 +137,9 @@ async def search_cassation_direct(
                             break
                     if docs:
                         break
-
-                # 2. Check latest precedent decisions on homepage for keyword relevance
-                if len(docs) < max_results:
-                    p_links = []
-                    for a in soup0.find_all("a", href=True):
-                        href = a["href"].strip()
-                        if "precedent-single-decision" in href:
-                            full_url = href if href.startswith("http") else f"{BASE_URL}{href}"
-                            if full_url not in seen_urls:
-                                seen_urls.add(full_url)
-                                p_links.append((full_url, clean_whitespace(a.get_text(" ", strip=True))))
-
-                    # Fetch up to 6 recent precedent decisions and keep matching ones
-                    fetched_recent = await asyncio.gather(
-                        *[fetch_cassation_document(client, u, keywords) for u, _ in p_links[:6]],
-                        return_exceptions=True,
-                    )
-                    for (u, link_title), res in zip(p_links[:6], fetched_recent):
-                        if not isinstance(res, tuple):
-                            continue
-                        ftitle, fdate, ftext = res
-                        low = (ftitle + " " + ftext).lower()
-                        hits = sum(1 for kw in keywords if (kw[:5] if len(kw) >= 5 else kw) in low)
-                        if hits > 0:
-                            docs.append(
-                                RawDocument(
-                                    source="cassationcourt.am",
-                                    title=ftitle or link_title or "Վճռաբեկ դատարանի որոշում",
-                                    url=u,
-                                    date=fdate,
-                                    meta="Վճռաբեկ դատարանի նախադեպային որոշում",
-                                    snippet=ftext[:350],
-                                    content=ftext,
-                                    via="direct",
-                                )
-                            )
-                            if len(docs) >= max_results:
-                                break
         except Exception:
             pass
 
-        # Enrich any docs that don't yet have content
         to_fetch = [d for d in docs if not d.content and not d.url.lower().endswith(".pdf")]
         if to_fetch:
             fetched = await asyncio.gather(

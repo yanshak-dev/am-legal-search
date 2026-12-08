@@ -21,6 +21,12 @@ SECTIONS = [
     ("/deputy-pm-decrees/", "Փոխվարչապետի որոշում"),
 ]
 
+_GENERIC_EGOV_WORDS = {
+    "որոշում", "որոշման", "օրենք", "օրենքի", "օրենսգիրք", "օրենսգրքի",
+    "հայաստանի", "հանրապետության", "կառավարության", "վարչապետի", "մասին",
+    "կարգ", "կարգի", "փոփոխություն", "լրացում", "հաստատելու", "սահմանելու",
+}
+
 
 async def fetch_egov_document(
     client: httpx.AsyncClient, url: str, keywords: list[str]
@@ -31,7 +37,6 @@ async def fetch_egov_document(
         if r.status_code != 200:
             return "", "", ""
         soup = BeautifulSoup(r.text, "lxml")
-        # Try main content block
         content_el = (
             soup.select_one("#content")
             or soup.select_one(".content")
@@ -61,18 +66,21 @@ async def fetch_egov_document(
 async def search_egov_recent(
     armenian_query: str,
     alt_queries: list[str] | None = None,
+    topic_keywords: list[str] | None = None,
     max_results: int = 4,
 ) -> list[RawDocument]:
-    """Scan recent pages of e-gov.am decree sections for keyword matches.
-    (Historical decrees across the whole e-gov.am archive are covered by Google Search Grounding.)
+    """Scan recent pages of e-gov.am decree sections for strict topic-keyword matches.
+    (Historical decrees across the whole e-gov.am archive are covered by dedicated Google Search Grounding.)
     """
-    terms_raw = [armenian_query] + (alt_queries or [])
+    raw_kws = topic_keywords or [
+        w
+        for q in [armenian_query] + (alt_queries or [])
+        for w in re.split(r"[\s,.;:()«»\"']+", q)
+        if len(w) >= 3
+    ]
     keywords = list(
         dict.fromkeys(
-            w.lower()
-            for q in terms_raw
-            for w in re.split(r"[\s,.;:()«»\"']+", q)
-            if len(w) >= 3
+            w.lower() for w in raw_kws if w.lower() not in _GENERIC_EGOV_WORDS and len(w) >= 4
         )
     )
     if not keywords:
@@ -102,15 +110,19 @@ async def search_egov_recent(
                 if len(title) < 8:
                     continue
                 low = title.lower()
-                # Check stem prefix match (Armenian inflections share first 5-6 chars)
+                matched = 0
                 score = 0
                 for kw in keywords:
-                    stem = kw[: min(len(kw), 6)] if len(kw) >= 5 else kw
+                    stem = kw[: min(len(kw), 6)] if len(kw) >= 6 else kw
                     if kw in low:
+                        matched += 1
                         score += 3
-                    elif len(stem) >= 4 and stem in low:
+                    elif len(stem) >= 5 and stem in low:
+                        matched += 1
                         score += 2
-                if score > 0:
+                # Require strong topical match (at least 2 keywords if query has >=2, else 1 exact)
+                min_needed = 2 if len(keywords) >= 2 else 1
+                if matched >= min_needed:
                     seen_urls.add(full_url)
                     candidates.append((score, title, full_url, label))
 

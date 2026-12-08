@@ -10,9 +10,15 @@ from app.connectors.common import clean_whitespace, make_client
 
 BASE_URL = "https://www.datalex.am"
 
-# Simple in-memory cache for BARL.MODULE_PARAMS per app so searches are fast
 _PARAMS_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_TTL_SEC = 1800.0
+
+_GENERIC_HY_STOPWORDS = {
+    "օրենք", "օրենքի", "օրենսգիրք", "օրենսգրքի", "հոդված", "հոդվածի",
+    "որոշում", "որոշման", "պայմանագիր", "պայմանագրի", "դատարան", "դատարանի",
+    "հայաստանի", "հանրապետության", "մասին", "կարգ", "կարգի", "իրավունք", "իրավունքի",
+    "գործ", "գործի", "հայց", "հայցի", "պահանջ", "պահանջի",
+}
 
 
 async def _get_grid_params(client: httpx.AsyncClient, app_name: str) -> dict:
@@ -88,6 +94,33 @@ async def _query_datalex_app(
     return (data.get("result") or {}).get("data") or []
 
 
+def _score_row(row: dict, keywords: list[str]) -> int:
+    text = f"{row.get('claim', '')} {row.get('verdict', '')}".lower()
+    if not text.strip():
+        return 0
+    score = 0
+    matched_specific = 0
+    for kw in keywords:
+        kl = kw.lower()
+        stem = kl[: min(len(kl), 6)] if len(kl) >= 6 else kl
+        is_generic = kl in _GENERIC_HY_STOPWORDS
+        if kl in text:
+            score += 1 if is_generic else 4
+            if not is_generic:
+                matched_specific += 1
+        elif len(stem) >= 5 and stem in text:
+            score += 1 if is_generic else 3
+            if not is_generic:
+                matched_specific += 1
+    # Require at least one non-generic topic keyword match if we have specific keywords
+    has_specific_kws = any(k.lower() not in _GENERIC_HY_STOPWORDS for k in keywords)
+    if has_specific_kws and matched_specific == 0:
+        return 0
+    if row.get("is_precident") == 1:
+        score += 2
+    return score
+
+
 def _row_to_doc(row: dict) -> RawDocument | None:
     ext_id = str(row.get("case_external_id") or row.get("_id") or "").strip()
     case_number = clean_whitespace(str(row.get("case_number") or ""))
@@ -157,57 +190,61 @@ def _row_to_doc(row: dict) -> RawDocument | None:
 async def search_datalex(
     armenian_query: str,
     alt_queries: list[str] | None = None,
+    topic_keywords: list[str] | None = None,
     case_number: str = "",
     max_results: int = 4,
 ) -> list[RawDocument]:
-    # Datalex's SSL certificate chain often fails strict verification on Windows
+    keywords = topic_keywords or [
+        w for w in re.split(r"[\s,.;:()«»\"']+", armenian_query) if len(w) >= 3
+    ]
+
     async with make_client(verify=False, timeout=22.0) as client:
         rows: list[dict] = []
 
-        # 1. If a specific court case number was detected, search by case_number directly
+        # 1. Exact court case number lookup
         if case_number and "/" in case_number:
             rows = await _query_datalex_app(
                 client, "AppCaseSearch", {"case_number": case_number}, max_results
             )
+            if rows:
+                return [d for d in (_row_to_doc(r) for r in rows[:max_results]) if d]
 
-        # 2. Search in general civil/admin cases by claim text
-        if len(rows) < max_results and armenian_query:
+        # 2. Fetch candidate batch (15 rows) by full Armenian topic phrase and re-rank by keyword match
+        seen: set[str] = set()
+        if armenian_query:
             claim_rows = await _query_datalex_app(
-                client, "AppCaseSearch", {"claim": armenian_query}, max_results
+                client, "AppCaseSearch", {"claim": armenian_query}, 15
             )
-            seen = {str(r.get("case_external_id") or r.get("_id")) for r in rows}
             for r in claim_rows:
                 rid = str(r.get("case_external_id") or r.get("_id"))
                 if rid not in seen:
                     rows.append(r)
                     seen.add(rid)
 
-        # 3. Try alternative concise Armenian keyword if few matches
-        if len(rows) < 2 and alt_queries:
+        # 3. Supplement with alternative precise multi-word legal phrases if needed
+        if len(rows) < 4 and alt_queries:
             for alt in alt_queries[:2]:
+                if len(alt.split()) < 2 and alt.lower() in _GENERIC_HY_STOPWORDS:
+                    continue
                 extra = await _query_datalex_app(
-                    client, "AppCaseSearch", {"claim": alt}, max_results
+                    client, "AppCaseSearch", {"claim": alt}, 10
                 )
-                seen = {str(r.get("case_external_id") or r.get("_id")) for r in rows}
                 for r in extra:
                     rid = str(r.get("case_external_id") or r.get("_id"))
                     if rid not in seen:
                         rows.append(r)
                         seen.add(rid)
-                if len(rows) >= max_results:
-                    break
 
-        # 4. Fallback: try longest single legal term in claim
-        if not rows:
-            words = [w for w in re.split(r"[\s,.;:()«»\"']+", armenian_query) if len(w) >= 4]
-            if words:
-                longest = max(words, key=len)
-                rows = await _query_datalex_app(
-                    client, "AppCaseSearch", {"claim": longest}, max_results
-                )
+        # Score and filter strictly so off-topic newest lawsuits are dropped
+        scored = []
+        for row in rows:
+            sc = _score_row(row, keywords)
+            if sc > 0:
+                scored.append((sc, row))
+        scored.sort(key=lambda x: -x[0])
 
         docs: list[RawDocument] = []
-        for row in rows[:max_results]:
+        for _sc, row in scored[:max_results]:
             doc = _row_to_doc(row)
             if doc:
                 docs.append(doc)
