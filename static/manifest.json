@@ -1,0 +1,17 @@
+{
+  "name": "AM Legal Search — Поиск по правовым базам РА",
+  "short_name": "AM Legal",
+  "description": "Умный поиск и краткое ИИ-резюме по arlis.am, datalex.am, e-gov.am и cassationcourt.am",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f8fb",
+  "theme_color": "#1b365d",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
